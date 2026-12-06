@@ -1,0 +1,86 @@
+#!/bin/bash
+# Build a tmux .deb from SOURCE_TARBALL into OUT_DIR. Runs as root inside a
+# debian:<suite> container; installs its own build dependencies.
+# Env: UPSTREAM (deb upstream version), SHA, DATE, MAINTAINER.
+set -euo pipefail
+
+if [ $# -ne 2 ]; then
+  echo "Usage: build-deb SOURCE_TARBALL OUT_DIR" >&2
+  exit 2
+fi
+src=$(realpath "$1")
+mkdir -p "$2"
+out=$(realpath "$2")
+
+export DEBIAN_FRONTEND=noninteractive
+echo "Installing build dependencies"
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-unsafe-io \
+  build-essential autoconf automake pkg-config bison dpkg-dev distro-info-data \
+  libevent-dev libncurses-dev libjemalloc-dev libsystemd-dev libpng-dev zlib1g-dev >/dev/null
+
+. /etc/os-release
+arch=$(dpkg --print-architecture)
+# Match the repo's existing suffixes: ~deb13 (testing has no VERSION_ID)
+distro_tag=deb$(awk -F, -v s="$VERSION_CODENAME" '$3 == s { print $1 }' /usr/share/distro-info/debian.csv)
+[ "$distro_tag" != deb ] || { echo "Cannot derive version suffix for $ID $VERSION_CODENAME" >&2; exit 1; }
+deb_version="$UPSTREAM-1~nightly~$distro_tag"
+pkg=/tmp/pkg
+
+echo "Extracting source"
+cd /tmp
+tar -xzf "$src"
+cd tmux-*/
+
+echo "Building"
+sh autogen.sh
+eval "$(DEB_BUILD_MAINT_OPTIONS=hardening=+all dpkg-buildflags --export=sh)"
+./configure --prefix=/usr --enable-jemalloc --enable-systemd --enable-images
+make -j"$(nproc)"
+make install-strip DESTDIR=$pkg
+TERM=xterm $pkg/usr/bin/tmux -L smoke -f /dev/null new-session -d
+$pkg/usr/bin/tmux -L smoke kill-server
+
+echo "Packaging"
+gzip -9n $pkg/usr/share/man/man1/tmux.1
+# As Debian: register as a login shell via debianutils' shells.d trigger,
+# and keep systemd-tmpfiles from reaping sockets.
+install -D -m 644 /dev/stdin $pkg/usr/share/debianutils/shells.d/tmux <<<'/usr/bin/tmux'
+install -D -m 644 /dev/stdin $pkg/usr/lib/tmpfiles.d/tmux.conf <<<'x /tmp/tmux-*'
+
+doc=$pkg/usr/share/doc/tmux
+mkdir -p $doc
+cp COPYING $doc/copyright
+cp README example_tmux.conf $doc/
+cat >$doc/changelog.Debian <<EOF
+tmux ($deb_version) $VERSION_CODENAME; urgency=medium
+
+  * Snapshot of tmux master at $SHA ($DATE).
+    https://github.com/tmux/tmux/commit/$SHA
+
+ -- $MAINTAINER  $(date -R)
+EOF
+gzip -9n $doc/changelog.Debian
+
+# dpkg-shlibdeps insists on a debian/control
+mkdir -p debian
+printf 'Source: tmux\n\nPackage: tmux\nArchitecture: any\n' >debian/control
+depends=$(dpkg-shlibdeps -O $pkg/usr/bin/tmux | sed -n 's/^shlibs:Depends=//p')
+
+mkdir -p $pkg/DEBIAN
+cat >$pkg/DEBIAN/control <<EOF
+Package: tmux
+Version: $deb_version
+Architecture: $arch
+Maintainer: $MAINTAINER
+Installed-Size: $(du -sk --exclude=DEBIAN $pkg | cut -f1)
+Depends: $depends
+Section: admin
+Priority: optional
+Homepage: https://github.com/tmux/tmux/wiki
+Description: terminal multiplexer
+ Unofficial snapshot build of tmux master (${SHA:0:8}).
+EOF
+
+# Release assets mangle "~", so name by suite; consumers read Version from the .deb.
+dpkg-deb --root-owner-group -Zxz --build $pkg "$out/tmux_${VERSION_CODENAME}_$arch.deb"
